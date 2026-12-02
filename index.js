@@ -32,10 +32,11 @@
         glossary: '',                // 兼容旧格式（每行 原文=译文）
         glossaryList: [],            // 结构化术语条目：[{from,to}]
         styleOpts: { size: '1em', color: '', bg: 100, bold: false, italic: false },
-        batchSize: 8,
+        batchSize: 4,
         concurrency: 3,
         showMesBtn: 'on',            // on | off —— 是否在每条消息上显示「译」按钮
         showBall: 'on',              // on | off —— 是否显示右下角的悬浮球
+        autoScroll: 'off',           // on | off —— 滚动时自动翻译新进入视口的消息
     };
 
     let settings = null;
@@ -172,6 +173,16 @@
                 try { got = await translateBatch(slice); } catch (e) { console.warn(TAG, '批次失败', e); got = []; }
                 const restored = got.map(t => restore(t || '', prep.tokenMap));
                 restored.forEach((t, j) => { outs[start + j] = t; });
+                // 这一批里没拿到译文的段落，单独重试一次（多半是模型漏了行）
+                const missing = [];
+                restored.forEach((t, j) => { if (!t && slice[j]) missing.push(j); });
+                for (const j of missing) {
+                    try {
+                        const one = await translateBatch([slice[j]]);
+                        const t = restore((one && one[0]) || '', prep.tokenMap);
+                        if (t) { outs[start + j] = t; restored[j] = t; }
+                    } catch (e) { console.warn(TAG, '单段重试失败', e); }
+                }
                 if (onBatch) onBatch(start, restored);
             }
         };
@@ -193,9 +204,18 @@
         ].join('\n');
     }
 
+    /**
+     * 切分模型的返回。优先按 §§ 标记切分 —— 逐行对齐时，模型少写一行或多插一个空行
+     * 都会让后面全部错位（表现为「一段译出、一段没译出」），按标记切才稳。
+     */
     function parseLines(content) {
-        return String(content || '').split(/\r?\n/)
-            .map(l => l.replace(/^\s*§§\s*/, '').replace(/^\s*\d+[.)、]\s*/, '').replace(/⏎/g, '\n').trim())
+        const s = String(content || '');
+        if (s.indexOf('§§') !== -1) {
+            return s.split('§§').slice(1)
+                .map(x => x.replace(/^[^\S\n]*[：:]?\s*/, '').replace(/⏎/g, '\n').replace(/\s+$/, ''));
+        }
+        return s.split(/\r?\n/)
+            .map(l => l.replace(/^\s*\d+[.)、]\s*/, '').replace(/⏎/g, '\n').trim())
             .filter(Boolean);
     }
 
@@ -341,6 +361,33 @@
         const all = messageNodes();
         const vis = all.filter(m => { const r = m.getBoundingClientRect(); return r.bottom > -80 && r.top < (window.innerHeight + 80) && r.height > 0; });
         return vis.length ? vis : all.slice(-6);
+    }
+
+    /** 只挑还没翻译过的可见消息，避免重复请求。 */
+    function untranslatedVisible() {
+        return visibleMessages().filter(m => !m.querySelector('.tipsy-tr-trans') && m.dataset.ttBusy !== '1');
+    }
+
+    /**
+     * 跟随滚动自动翻译：开启后，滚动停下时把新进入视口、还没译过的消息译掉，
+     * 相当于「翻到哪译到哪」，而不是只在点那一刻拍一张快照。
+     */
+    function startAutoWatch() {
+        const tick = () => {
+            state.autoTimer = null;
+            if (settings.autoScroll !== 'on' || state.busy) return;
+            const target = untranslatedVisible();
+            if (target.length) translateMessages(target);
+        };
+        const onScroll = () => {
+            if (settings.autoScroll !== 'on') return;
+            if (state.autoTimer) clearTimeout(state.autoTimer);
+            state.autoTimer = setTimeout(tick, 700); // 停稳再翻，避免滚动途中狂发请求
+        };
+        state.onScroll = onScroll;
+        window.addEventListener('scroll', onScroll, { passive: true });
+        const root = chatRoot();
+        if (root) root.addEventListener('scroll', onScroll, { passive: true });
     }
 
     /** 拆段：优先按 <p>，没有则按空行。返回带 DOM 锚点，供「就地嵌入」插入。 */
@@ -554,6 +601,14 @@
         bbLine.appendChild(bbLabel);
         body.appendChild(bbLine);
 
+        const asLine = el('div', 'tipsy-tr-line');
+        const asLabel = el('label', 'tipsy-tr-check');
+        const asInp = el('input'); asInp.type = 'checkbox'; asInp.checked = settings.autoScroll === 'on';
+        asInp.onchange = () => { settings.autoScroll = asInp.checked ? 'on' : 'off'; saveSettings(); };
+        asLabel.append(asInp, el('span', '', '跟随滚动自动翻译（翻到哪译到哪）'));
+        asLine.appendChild(asLabel);
+        body.appendChild(asLine);
+
         // 译文外观
         body.appendChild(el('div', 'tipsy-tr-subtitle', '译文外观'));
         body.appendChild(selectRow('字号', 'styleOpts.size', [
@@ -719,6 +774,7 @@
             applyBall();
             buildPanel();
             applyMesBtn();
+            startAutoWatch();
             if (!state.observer) {
                 state.observer = new MutationObserver(() => decorateMessages());
                 state.observer.observe(chatRoot(), { childList: true, subtree: true });
