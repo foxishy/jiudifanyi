@@ -34,6 +34,7 @@
         styleOpts: { size: '1em', color: '', bg: 100, bold: false, italic: false },
         batchSize: 8,
         concurrency: 3,
+        showMesBtn: 'on',            // on | off —— 是否在每条消息上显示「译」按钮
     };
 
     let settings = null;
@@ -343,13 +344,6 @@
             anchor.insertAdjacentElement('afterend', t);
             els[i] = t;
         });
-        const bar = document.createElement('div');
-        bar.className = 'tipsy-tr-inlinebar';
-        const hide = document.createElement('button');
-        hide.className = 'tipsy-tr-hide'; hide.type = 'button'; hide.textContent = '隐藏译文';
-        hide.onclick = () => clearTranslations(mes);
-        bar.appendChild(hide);
-        (mes.querySelector('.mes_text') || mes).appendChild(bar);
         return setter(els);
     }
 
@@ -373,10 +367,7 @@
             const h2 = document.createElement('div'); h2.className = 'tipsy-tr-colhead'; h2.textContent = '译文'; body.appendChild(h2);
             items.forEach((_, i) => { els[i] = pend(); body.appendChild(els[i]); });
         }
-        const hide = document.createElement('button');
-        hide.className = 'tipsy-tr-hide'; hide.type = 'button'; hide.textContent = '隐藏译文';
-        hide.onclick = () => box.remove();
-        box.append(body, hide);
+        box.appendChild(body);
         (mes.querySelector('.mes_text') || mes).appendChild(box);
         return setter(els);
     }
@@ -501,6 +492,14 @@
             ['off', '关闭'], ['on', '开启（发送 reasoning_effort）'],
         ], v => { settings.reasoning = v; saveSettings(); }));
 
+        const mbLine = el('div', 'tipsy-tr-line');
+        const mbLabel = el('label', 'tipsy-tr-check');
+        const mbInp = el('input'); mbInp.type = 'checkbox'; mbInp.checked = settings.showMesBtn !== 'off';
+        mbInp.onchange = () => { settings.showMesBtn = mbInp.checked ? 'on' : 'off'; saveSettings(); applyMesBtn(); };
+        mbLabel.append(mbInp, el('span', '', '在每条消息上显示「译」按钮'));
+        mbLine.appendChild(mbLabel);
+        body.appendChild(mbLine);
+
         // 译文外观
         body.appendChild(el('div', 'tipsy-tr-subtitle', '译文外观'));
         body.appendChild(selectRow('字号', 'styleOpts.size', [
@@ -620,6 +619,14 @@
         return line;
     }
 
+    /** 消息按钮的显示开关：关掉后消息上不再出现「译」图标，已存在的会被移除。 */
+    function applyMesBtn() {
+        const off = settings.showMesBtn === 'off';
+        document.body.classList.toggle('tipsy-tr-nomesbtn', off);
+        if (off) document.querySelectorAll('.tipsy-tr-mesbtn').forEach(b => b.remove());
+        else decorateMessages();
+    }
+
     /** 消息按钮：做成 ST 原生 .mes_button 图标（放在原生的「更多」区里），点一次翻译、再点还原。 */
     function decorateMessages() {
         for (const mes of messageNodes()) {
@@ -657,7 +664,7 @@
             if (!chatRoot()) { if (state.retry++ < 60) setTimeout(tryInit, 500); return; }
             buildBall();
             buildPanel();
-            decorateMessages();
+            applyMesBtn();
             if (!state.observer) {
                 state.observer = new MutationObserver(() => decorateMessages());
                 state.observer.observe(chatRoot(), { childList: true, subtree: true });
