@@ -274,3 +274,19 @@ body.tipsy-tr-noball .tipsy-tr-ball {
     border-radius: 6px;
     resize: vertical;
 }
+
+/* 总开关：比普通勾选项更显眼 */
+.tipsy-tr-master {
+    font-weight: 600;
+}
+
+.tipsy-tr-master input {
+    transform: scale(1.15);
+    margin-right: 6px;
+}
+
+/* 总开关关掉后的兜底：无论何种原因留下的入口都不显示 */
+body.tipsy-tr-disabled .tipsy-tr-ball,
+body.tipsy-tr-disabled .tipsy-tr-mesbtn {
+    display: none !important;
+}

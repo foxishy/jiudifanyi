@@ -23,6 +23,7 @@
     const MYMEMORY = 'https://api.mymemory.translated.net/get';
 
     const DEFAULTS = {
+        enabled: true,               // 总开关：关掉后扩展不介入界面与翻译
         provider: 'free',            // free | st | custom
         targetLang: 'zh-CN',
         layout: 'inline',            // inline | interleave | split
@@ -445,7 +446,7 @@
      */
     /** 稍后自动翻一次（去抖）：滚动停稳或新消息落定后调用。 */
     function scheduleAuto(delay) {
-        if (settings.autoScroll !== 'on') return;
+        if (settings.autoScroll !== 'on' || settings.enabled === false) return;
         if (state.autoTimer) clearTimeout(state.autoTimer);
         state.autoTimer = setTimeout(() => {
             state.autoTimer = null;
@@ -595,9 +596,21 @@
         document.body.appendChild(ball);
     }
 
+    /**
+     * 应用总开关。关掉时收起所有入口（悬浮球、消息按钮、自动翻译），
+     * 但不主动清除页面上已有的译文 —— 用户可能只是想先停一停。
+     */
+    function applyEnabled() {
+        const on = settings.enabled !== false;
+        document.body.classList.toggle('tipsy-tr-disabled', !on);
+        if (!on && state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; }
+        applyBall();
+        applyMesBtn();
+    }
+
     /** 悬浮球的显示开关：关掉后右下角的球不再出现。 */
     function applyBall() {
-        const off = settings.showBall === 'off';
+        const off = settings.showBall === 'off' || settings.enabled === false;
         document.body.classList.toggle('tipsy-tr-noball', off);
         const ball = document.getElementById('tipsy_tr_ball');
         if (off) { if (ball) ball.style.display = 'none'; }
@@ -619,6 +632,16 @@
         head.onclick = () => wrap.classList.toggle('open');
 
         settings = settings || loadSettings();
+
+        // 总开关
+        const enLine = el('div', 'tipsy-tr-line');
+        const enLabel = el('label', 'tipsy-tr-check tipsy-tr-master');
+        const enInp = el('input'); enInp.type = 'checkbox'; enInp.checked = settings.enabled !== false;
+        enInp.onchange = () => { settings.enabled = enInp.checked; saveSettings(); applyEnabled(); };
+        enLabel.append(enInp, el('span', '', '启用就地翻译'));
+        enLine.appendChild(enLabel);
+        body.appendChild(enLine);
+        body.appendChild(el('div', 'tipsy-tr-hint', '关掉后：悬浮球与消息按钮隐藏、不再自动翻译；已翻译的内容留在页面上，刷新即恢复原状。'));
 
         // 翻译通道
         body.appendChild(el('div', 'tipsy-tr-subtitle', '翻译服务'));
@@ -842,7 +865,7 @@
 
     /** 消息按钮的显示开关：关掉后消息上不再出现「译」图标，已存在的会被移除。 */
     function applyMesBtn() {
-        const off = settings.showMesBtn === 'off';
+        const off = settings.showMesBtn === 'off' || settings.enabled === false;
         document.body.classList.toggle('tipsy-tr-nomesbtn', off);
         if (off) document.querySelectorAll('.tipsy-tr-mesbtn').forEach(b => b.remove());
         else decorateMessages();
@@ -850,6 +873,7 @@
 
     /** 消息按钮：做成 ST 原生 .mes_button 图标（放在原生的「更多」区里），点一次翻译、再点还原。 */
     function decorateMessages() {
+        if (settings.enabled === false) return; // 总开关关掉时不注入
         for (const mes of messageNodes()) {
             if (mes.querySelector('.tipsy-tr-mesbtn')) continue;
             const host = mes.querySelector('.extraMesButtons') || mes.querySelector('.mes_buttons') || mes.querySelector('.mes_text') || mes;
@@ -883,10 +907,9 @@
         // 等 DOM 与 #chat 就绪
         const tryInit = () => {
             if (!chatRoot()) { if (state.retry++ < 60) setTimeout(tryInit, 500); return; }
-            applyBall();
             buildPanel();
-            applyMesBtn();
             startAutoWatch();
+            applyEnabled();
             if (!state.observer) {
                 state.observer = new MutationObserver(() => {
                     decorateMessages();
