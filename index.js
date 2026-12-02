@@ -224,27 +224,53 @@
         return (data && data.responseData && data.responseData.translatedText) || '';
     }
 
+    /** 取 ST 当前选择的聊天补全来源与模型（宿主为每一个请求都带上它们，缺了会被拒绝）。 */
+    function stHostDefaults() {
+        const c = ctx() || {};
+        const oai = c.chatCompletionSettings || {};
+        let model = '';
+        try { if (typeof c.getChatCompletionModel === 'function') model = c.getChatCompletionModel() || ''; } catch { }
+        if (!model) model = oai.openai_model || '';
+        return { source: oai.chat_completion_source || 'openai', model };
+    }
+
     async function viaST(texts) {
         const c = settings.custom || {};
-        const useCustom = settings.provider === 'custom' && c.url;
+        const useCustom = settings.provider === 'custom' && !!c.url;
+        const host = stHostDefaults();
         const body = {
-            chat_completion_source: useCustom ? (c.source || 'custom') : undefined,
-            model: useCustom ? (c.model || undefined) : undefined,
+            chat_completion_source: useCustom ? (c.source || 'custom') : host.source,
+            model: useCustom ? (c.model || '') : host.model,
             messages: [{ role: 'user', content: buildPrompt(texts) }],
             max_tokens: 4096,
+            temperature: 0.2,
         };
-        if (useCustom) { body.reverse_proxy = c.url; body.proxy_password = c.key || ''; }
+        if (useCustom) {
+            body.custom_url = c.url;
+            body.reverse_proxy = c.url;
+            body.proxy_password = c.key || '';
+        } else if (host.source === 'custom') {
+            // 宿主自己配的是自定义端点：它的服务地址必须随请求一起送，否则服务端没有落点
+            body.custom_url = (ctx() && ctx().chatCompletionSettings && ctx().chatCompletionSettings.custom_url) || '';
+        }
         if (settings.reasoning === 'on') body.reasoning_effort = 'high';
-        Object.keys(body).forEach(k => body[k] === undefined && delete body[k]);
 
         const res = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
             headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
             body: JSON.stringify(body),
         });
-        if (!res.ok) throw new Error('ST 生成端点 HTTP ' + res.status);
+        if (!res.ok) {
+            const detail = await res.text().catch(() => '');
+            throw new Error('ST 生成端点 HTTP ' + res.status + (detail ? '：' + detail.slice(0, 140) : ''));
+        }
         const data = await res.json();
-        const lines = parseLines(extractContent(data));
+        if (data && data.error) throw new Error(data.error.message || 'ST 返回错误');
+        const text = extractContent(data);
+        if (!text || !text.trim()) {
+            throw new Error('ST 返回了空内容。常见原因：所配的 API 密钥已失效（宿主把上游的未授权错误吞成了空响应），或该模型先输出思维链、把额度占满了。');
+        }
+        const lines = parseLines(text);
         if (lines.length >= texts.length) return lines.slice(0, texts.length);
         return lines.concat(texts.slice(lines.length).map(() => '')); // 缺的留空，由 UI 提示
     }
@@ -594,17 +620,27 @@
         return line;
     }
 
+    /** 消息按钮：做成 ST 原生 .mes_button 图标（放在原生的「更多」区里），点一次翻译、再点还原。 */
     function decorateMessages() {
         for (const mes of messageNodes()) {
-            if (mes.querySelector('.tipsy-tr-btn')) continue;
-            const host = mes.querySelector('.mes_buttons') || mes.querySelector('.mes_text') || mes;
-            const btn = el('button', 'tipsy-tr-btn', '翻译');
-            btn.type = 'button';
+            if (mes.querySelector('.tipsy-tr-mesbtn')) continue;
+            const host = mes.querySelector('.extraMesButtons') || mes.querySelector('.mes_buttons') || mes.querySelector('.mes_text') || mes;
+            const btn = document.createElement('div');
+            btn.className = 'mes_button tipsy-tr-mesbtn fa-solid fa-language';
             btn.title = '翻译这条消息';
-            btn.onclick = async () => {
-                btn.disabled = true; btn.textContent = '…';
-                await translateOne(mes);
-                btn.disabled = false; btn.textContent = '翻译';
+            const setState = (done) => {
+                btn.dataset.done = done ? '1' : '0';
+                btn.classList.toggle('fa-rotate-left', done);
+                btn.classList.toggle('fa-language', !done);
+                btn.title = done ? '还原原文' : '翻译这条消息';
+            };
+            setState(false);
+            btn.onclick = async (e) => {
+                e.stopPropagation();
+                if (btn.dataset.done === '1') { clearTranslations(mes); setState(false); return; }
+                btn.classList.add('fa-spin');
+                try { await translateOne(mes); setState(true); }
+                finally { btn.classList.remove('fa-spin'); }
             };
             host.appendChild(btn);
         }
