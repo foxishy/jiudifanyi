@@ -36,7 +36,7 @@
         concurrency: 3,
         showMesBtn: 'on',            // on | off —— 是否在每条消息上显示「译」按钮
         showBall: 'on',              // on | off —— 是否显示右下角的悬浮球
-        autoScroll: 'off',           // on | off —— 滚动时自动翻译新进入视口的消息
+        autoScroll: 'on',            // on | off —— 滚动/新消息出现时自动翻译新进入视口的消息
         extraParams: '',             // JSON —— 用户自定义的额外请求参数（如锁死思考的写法）
     };
 
@@ -443,22 +443,24 @@
      * 跟随滚动自动翻译：开启后，滚动停下时把新进入视口、还没译过的消息译掉，
      * 相当于「翻到哪译到哪」，而不是只在点那一刻拍一张快照。
      */
-    function startAutoWatch() {
-        const tick = () => {
+    /** 稍后自动翻一次（去抖）：滚动停稳或新消息落定后调用。 */
+    function scheduleAuto(delay) {
+        if (settings.autoScroll !== 'on') return;
+        if (state.autoTimer) clearTimeout(state.autoTimer);
+        state.autoTimer = setTimeout(() => {
             state.autoTimer = null;
             if (settings.autoScroll !== 'on' || state.busy) return;
             const target = untranslatedVisible();
             if (target.length) translateMessages(target);
-        };
-        const onScroll = () => {
-            if (settings.autoScroll !== 'on') return;
-            if (state.autoTimer) clearTimeout(state.autoTimer);
-            state.autoTimer = setTimeout(tick, 700); // 停稳再翻，避免滚动途中狂发请求
-        };
+        }, typeof delay === 'number' ? delay : 700);
+    }
+
+    function startAutoWatch() {
+        const onScroll = () => scheduleAuto(700); // 停稳再翻，避免滚动途中狂发请求
         state.onScroll = onScroll;
-        window.addEventListener('scroll', onScroll, { passive: true });
+        window.addEventListener('scroll', onScroll, { passive: true, capture: true });
         const root = chatRoot();
-        if (root) root.addEventListener('scroll', onScroll, { passive: true });
+        if (root) root.addEventListener('scroll', onScroll, { passive: true, capture: true });
     }
 
     /** 拆段：优先按 <p>，没有则按空行。返回带 DOM 锚点，供「就地嵌入」插入。 */
@@ -700,7 +702,7 @@
 
         const asLine = el('div', 'tipsy-tr-line');
         const asLabel = el('label', 'tipsy-tr-check');
-        const asInp = el('input'); asInp.type = 'checkbox'; asInp.checked = settings.autoScroll === 'on';
+        const asInp = el('input'); asInp.type = 'checkbox'; asInp.checked = settings.autoScroll !== 'off';
         asInp.onchange = () => { settings.autoScroll = asInp.checked ? 'on' : 'off'; saveSettings(); };
         asLabel.append(asInp, el('span', '', '跟随滚动自动翻译（翻到哪译到哪）'));
         asLine.appendChild(asLabel);
@@ -886,7 +888,10 @@
             applyMesBtn();
             startAutoWatch();
             if (!state.observer) {
-                state.observer = new MutationObserver(() => decorateMessages());
+                state.observer = new MutationObserver(() => {
+                    decorateMessages();
+                    scheduleAuto(900); // 新消息落定后也自动翻
+                });
                 state.observer.observe(chatRoot(), { childList: true, subtree: true });
             }
         };
