@@ -14,7 +14,7 @@
 然后刷新页面（或重启 SillyTavern），扩展列表里会出现「就地翻译」。
 卸载 = 删掉这个文件夹。
 
-> 也可以用自己的 Git 仓库地址走 ST 自带的「扩展安装器」安装。
+> **一行装**：SillyTavern → 扩展 → **Install extension** → 填 `https://github.com/foxishy/jiudifanyi`
 
 ## 三种翻译通道
 

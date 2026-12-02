@@ -3,6 +3,7 @@
   "loading_order": 120,
   "js": "index.js",
   "css": "style.css",
-  "author": "（请填写你的名字或 GitHub ID）",
-  "version": "1.0.0"
+  "author": "foxishy",
+  "version": "1.0.0",
+  "homePage": "https://github.com/foxishy/jiudifanyi"
 }
