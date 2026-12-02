@@ -169,20 +169,39 @@
             while (cursor < starts.length) {
                 const start = starts[cursor++];
                 const slice = prep.texts.slice(start, start + BATCH);
-                let got;
+                let got = [];
                 try { got = await translateBatch(slice); } catch (e) { console.warn(TAG, '批次失败', e); got = []; }
+                if (!Array.isArray(got)) got = [];
+
+                // 数额不符 → 模型多半漏了行/多插了行，此时按序对齐会整体错位，
+                // 所以整批改为一段一请求，宁可慢一点也要对得上。
+                if (got.length !== slice.length) {
+                    console.warn(TAG, '批次数额不符（期望 ' + slice.length + '，收到 ' + got.length + '），改为逐段重发');
+                    const one2 = [];
+                    for (let j = 0; j < slice.length; j++) {
+                        try {
+                            const r = await translateBatch([slice[j]]);
+                            one2[j] = (Array.isArray(r) && r[0]) || '';
+                        } catch (e) { console.warn(TAG, '单段重发失败', e); one2[j] = ''; }
+                    }
+                    got = one2;
+                }
+
                 const restored = got.map(t => restore(t || '', prep.tokenMap));
                 restored.forEach((t, j) => { outs[start + j] = t; });
-                // 这一批里没拿到译文的段落，单独重试一次（多半是模型漏了行）
-                const missing = [];
-                restored.forEach((t, j) => { if (!t && slice[j]) missing.push(j); });
-                for (const j of missing) {
-                    try {
-                        const one = await translateBatch([slice[j]]);
-                        const t = restore((one && one[0]) || '', prep.tokenMap);
-                        if (t) { outs[start + j] = t; restored[j] = t; }
-                    } catch (e) { console.warn(TAG, '单段重试失败', e); }
+
+                // 兜底：还是空的，再单独试一次
+                for (let j = 0; j < restored.length; j++) {
+                    if (!restored[j] && slice[j]) {
+                        try {
+                            const r = await translateBatch([slice[j]]);
+                            const t = restore((Array.isArray(r) && r[0]) || '', prep.tokenMap);
+                            if (t) { outs[start + j] = t; restored[j] = t; }
+                        } catch (e) { console.warn(TAG, '单段重试失败', e); }
+                    }
                 }
+
+                state.lastDebug = { expected: slice.length, got: got.length, raw: (got || []).slice(0, 3) };
                 if (onBatch) onBatch(start, restored);
             }
         };
@@ -326,9 +345,9 @@
             throw new Error('宿主返回了空内容。常见原因：API 密钥已失效（宿主把上游未授权错误吞成了空响应），或该模型先输出思维链、把额度占满了。');
         }
 
-        const lines = parseLines(content);
-        if (lines.length >= texts.length) return lines.slice(0, texts.length);
-        return lines.concat(texts.slice(lines.length).map(() => ''));
+        // 注意：这里不补齐到 texts.length —— 上层要能看出「数额不符」，
+        // 否则错位的段落会拿到别的段的译文，被误判成翻译成功。
+        return parseLines(content);
     }
 
     function extractContent(data) {
@@ -601,6 +620,16 @@
         bbLine.appendChild(bbLabel);
         body.appendChild(bbLine);
 
+        // 性能（模型容易漏行时可把每批段数调小）
+        body.appendChild(el('div', 'tipsy-tr-subtitle', '性能'));
+        body.appendChild(selectRow('每批段数', 'batchSize', [
+            ['1', '1 段（最稳，最慢）'],
+            ['2', '2 段'], ['3', '3 段'], ['4', '4 段（默认）'], ['6', '6 段'], ['8', '8 段（最快）'],
+        ], v => { settings.batchSize = Number(v) || 4; saveSettings(); }));
+        body.appendChild(selectRow('并发数', 'concurrency', [
+            ['1', '1（最稳）'], ['2', '2'], ['3', '3（默认）'], ['4', '4'], ['6', '6（最快）'],
+        ], v => { settings.concurrency = Number(v) || 3; saveSettings(); }));
+
         const asLine = el('div', 'tipsy-tr-line');
         const asLabel = el('label', 'tipsy-tr-check');
         const asInp = el('input'); asInp.type = 'checkbox'; asInp.checked = settings.autoScroll === 'on';
@@ -608,6 +637,19 @@
         asLabel.append(asInp, el('span', '', '跟随滚动自动翻译（翻到哪译到哪）'));
         asLine.appendChild(asLabel);
         body.appendChild(asLine);
+
+        // 诊断：模型返回段数与期望不符时，说明它在漏行/多插行
+        const dg = el('div', 'tipsy-tr-hint', '');
+        dg.id = 'tipsy_tr_diag';
+        const refreshDiag = () => {
+            const d = state.lastDebug;
+            if (!d) { dg.textContent = '最近一次翻译：暂无记录'; return; }
+            dg.textContent = '最近一次批次：期望 ' + d.expected + ' 段，收到 ' + d.got + ' 段'
+                + (d.expected === d.got ? '（正常）' : '（模型漏行，已改逐段重发）');
+        };
+        refreshDiag();
+        setInterval(refreshDiag, 2000);
+        body.appendChild(dg);
 
         // 译文外观
         body.appendChild(el('div', 'tipsy-tr-subtitle', '译文外观'));
