@@ -60,7 +60,14 @@
         }
         const s = Object.assign(clone(DEFAULTS), stored || {});
         s.custom = Object.assign(clone(DEFAULTS.custom), (stored && stored.custom) || {});
+        // 一次性迁移：旧默认协议 'custom' 在宿主侧只认宿主自己存的密钥，面板里填的会被忽略。
+        // 只有在用户确实填了自己的端点密钥时才升级为等价的 'openai'（否则保留原样，交给宿主自己的密钥）。
+        if (s.custom.source === 'custom' && s.custom.url && s.custom.key) {
+            s.custom.source = 'openai';
+            console.info(TAG, '已把自定义端点的协议从 custom 升级为 openai，使面板里的密钥生效');
+        }
         settings = s;
+        saveSettings();
         return s;
     }
 
