@@ -243,52 +243,72 @@
         return { source: oai.chat_completion_source || 'openai', model };
     }
 
+    /** 通道协议：custom 会让宿主的密钥失效，统一映射为等价的 openai。 */
+    function customSource(c) {
+        return (c.source && c.source !== 'custom') ? c.source : 'openai';
+    }
+
+    /**
+     * 走宿主生成端点。优先使用宿主官方给扩展的封装 ChatCompletionService ——
+     * 新版宿主（如 Luker 2.x）把 /generate 改成了 WebSocket 隧道，直接 fetch 只会拿到
+     * 一个合成的空 JSON（{}），必须经由该服务才能拿到真正的响应。
+     */
     async function viaST(texts) {
         const c = settings.custom || {};
         const useCustom = settings.provider === 'custom' && !!c.url;
         const host = stHostDefaults();
-        const body = {
-            chat_completion_source: useCustom ? (c.source || 'custom') : host.source,
+        const prompt = buildPrompt(texts);
+
+        const payload = {
+            messages: [{ role: 'user', content: prompt }],
             model: useCustom ? (c.model || '') : host.model,
-            messages: [{ role: 'user', content: buildPrompt(texts) }],
+            chat_completion_source: useCustom ? customSource(c) : host.source,
             max_tokens: 4096,
             temperature: 0.2,
+            // 推理：显式表达「关」，宿主的映射表会翻成各家原生参数
+            // （DeepSeek 为 thinking:{type:'disabled'}，OpenAI 兼容串为 reasoning_effort:'none'）
+            reasoning_effort: settings.reasoning === 'on' ? 'high' : 'off',
         };
         if (useCustom) {
-            // 走宿主的「中转代理」语义：宿主会因此改用我们给的地址与密钥，
-            // 而不是它自己存的那份（custom 源下宿主只认自己的密钥，填了也无效）。
-            // 协议为 custom 时映射成 openai —— 两者请求体格式一致，且只有非 custom 的源才接受 reverse_proxy。
-            body.chat_completion_source = (c.source && c.source !== 'custom') ? c.source : 'openai';
-            body.reverse_proxy = c.url;
-            body.proxy_password = c.key || '';
-            delete body.custom_url;
+            // 走宿主的「中转代理」语义，宿主才会改用我们给的地址与密钥
+            payload.reverse_proxy = c.url;
+            if (c.key) payload.proxy_password = c.key;
         } else if (host.source === 'custom') {
-            // 宿主自己配的是自定义端点：它的服务地址必须随请求一起送，否则服务端没有落点
-            body.custom_url = (ctx() && ctx().chatCompletionSettings && ctx().chatCompletionSettings.custom_url) || '';
+            payload.custom_url = (ctx() && ctx().chatCompletionSettings && ctx().chatCompletionSettings.custom_url) || '';
         }
-        // 推理：默认显式关闭 —— 发 'off' 而不是「不发送」。
-        // 宿主的映射表会把 off 翻成各家原生关闭参数（DeepSeek 为 thinking:{type:'disabled'}，
-        // OpenAI 兼容串为 reasoning_effort:'none'），这样才真的不思考。
-        body.reasoning_effort = settings.reasoning === 'on' ? 'high' : 'off';
 
-        const res = await fetch('/api/backends/chat-completions/generate', {
-            method: 'POST',
-            headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
-            body: JSON.stringify(body),
-        });
-        if (!res.ok) {
-            const detail = await res.text().catch(() => '');
-            throw new Error('ST 生成端点 HTTP ' + res.status + (detail ? '：' + detail.slice(0, 140) : ''));
+        let content = '';
+        const svc = (ctx() || {}).ChatCompletionService;
+
+        if (svc && typeof svc.sendRequest === 'function') {
+            // 官方封装：自己处理传输（含新版的 WS 隧道）与响应解析
+            const data = typeof svc.createRequestData === 'function' ? svc.createRequestData(payload) : payload;
+            data.reasoning_effort = payload.reasoning_effort;
+            const res = await svc.sendRequest(data, true);
+            content = (res && (res.content ?? res.text)) || (typeof res === 'string' ? res : '');
+        } else {
+            // 回退：老版本宿主没有该服务，直接请求（响应可能是新版架构下的空壳）
+            const res = await fetch('/api/backends/chat-completions/generate', {
+                method: 'POST',
+                headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
+                body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+                const detail = await res.text().catch(() => '');
+                throw new Error('ST 生成端点 HTTP ' + res.status + (detail ? '：' + detail.slice(0, 140) : ''));
+            }
+            const json = await res.json().catch(() => null);
+            if (json && json.error) throw new Error(json.error.message || 'ST 返回错误');
+            content = extractContent(json);
         }
-        const data = await res.json();
-        if (data && data.error) throw new Error(data.error.message || 'ST 返回错误');
-        const text = extractContent(data);
-        if (!text || !text.trim()) {
-            throw new Error('ST 返回了空内容。常见原因：所配的 API 密钥已失效（宿主把上游的未授权错误吞成了空响应），或该模型先输出思维链、把额度占满了。');
+
+        if (!content || !String(content).trim()) {
+            throw new Error('宿主返回了空内容。常见原因：API 密钥已失效（宿主把上游未授权错误吞成了空响应），或该模型先输出思维链、把额度占满了。');
         }
-        const lines = parseLines(text);
+
+        const lines = parseLines(content);
         if (lines.length >= texts.length) return lines.slice(0, texts.length);
-        return lines.concat(texts.slice(lines.length).map(() => '')); // 缺的留空，由 UI 提示
+        return lines.concat(texts.slice(lines.length).map(() => ''));
     }
 
     function extractContent(data) {
