@@ -27,7 +27,7 @@
         targetLang: 'zh-CN',
         layout: 'inline',            // inline | interleave | split
         reasoning: 'off',            // on | off
-        custom: { url: '', key: '', model: '', source: 'custom' },
+        custom: { url: '', key: '', model: '', source: 'openai' },
         glossaryEnabled: true,
         glossary: '',                // 兼容旧格式（每行 原文=译文）
         glossaryList: [],            // 结构化术语条目：[{from,to}]
@@ -259,7 +259,10 @@
             // 宿主自己配的是自定义端点：它的服务地址必须随请求一起送，否则服务端没有落点
             body.custom_url = (ctx() && ctx().chatCompletionSettings && ctx().chatCompletionSettings.custom_url) || '';
         }
-        if (settings.reasoning === 'on') body.reasoning_effort = 'high';
+        // 推理：默认显式关闭 —— 发 'off' 而不是「不发送」。
+        // 宿主的映射表会把 off 翻成各家原生关闭参数（DeepSeek 为 thinking:{type:'disabled'}，
+        // OpenAI 兼容串为 reasoning_effort:'none'），这样才真的不思考。
+        body.reasoning_effort = settings.reasoning === 'on' ? 'high' : 'off';
 
         const res = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
@@ -483,12 +486,14 @@
         customBox.appendChild(inputRow('密钥', 'custom.key', 'sk-…', 'password'));
         customBox.appendChild(inputRow('模型名', 'custom.model', 'gpt-4o / deepseek-chat'));
         customBox.appendChild(selectRow('协议', 'custom.source', [
-            ['custom', 'OpenAI 兼容（通用）'],
-            ['openai', 'OpenAI'],
-            ['deepseek', 'DeepSeek'],
+            ['openai', 'OpenAI 兼容（通用，推荐）'],
+            ['deepseek', 'DeepSeek（可真正关闭思考）'],
             ['openrouter', 'OpenRouter'],
             ['ollama', 'Ollama'],
+            ['custom', '自定义源（密钥需在 SillyTavern 里配）'],
         ], v => { settings.custom.source = v; saveSettings(); }));
+        customBox.appendChild(el('div', 'tipsy-tr-hint',
+            '提示：若你的端点代理的是 DeepSeek 模型，选 DeepSeek —— 关闭思考时会使用它官方的 thinking 参数。'));
         body.appendChild(customBox);
         const renderCustom = () => { customBox.style.display = (settings.provider === 'custom') ? '' : 'none'; };
 
