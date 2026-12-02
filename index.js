@@ -37,6 +37,7 @@
         showMesBtn: 'on',            // on | off —— 是否在每条消息上显示「译」按钮
         showBall: 'on',              // on | off —— 是否显示右下角的悬浮球
         autoScroll: 'off',           // on | off —— 滚动时自动翻译新进入视口的消息
+        extraParams: '',             // JSON —— 用户自定义的额外请求参数（如锁死思考的写法）
     };
 
     let settings = null;
@@ -246,10 +247,18 @@
     }
 
     async function viaFree(texts) {
+        const freeBody = {
+            model: 'Index-Translate-35B-A3B',
+            temperature: 0.2,
+            chat_template_kwargs: { enable_thinking: false }, // 默认关思考
+            messages: [{ role: 'user', content: buildPrompt(texts) }],
+        };
+        const fx = extraParams();
+        if (fx) Object.assign(freeBody, fx); // 直连端点，直接合并
         const res = await fetch(BILI, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: 'Index-Translate-35B-A3B', temperature: 0.2, chat_template_kwargs: { enable_thinking: false }, messages: [{ role: 'user', content: buildPrompt(texts) }] }),
+            body: JSON.stringify(freeBody),
         });
         if (!res.ok) throw new Error('免费端点 HTTP ' + res.status);
         const data = await res.json();
@@ -280,6 +289,43 @@
         try { if (typeof c.getChatCompletionModel === 'function') model = c.getChatCompletionModel() || ''; } catch { }
         if (!model) model = oai.openai_model || '';
         return { source: oai.chat_completion_source || 'openai', model };
+    }
+
+    /**
+     * 简易 JSON → YAML（宿主合并自定义参数用的是 YAML 文本）。
+     * 只处理对象/数组/标量这些常见形态，足够表达关思考之类的参数。
+     */
+    function toYaml(value, indent) {
+        const pad = indent || '';
+        if (Array.isArray(value)) {
+            if (!value.length) return pad + '[]\n';
+            return value.map(v => pad + '- ' + JSON.stringify(v) + '\n').join('');
+        }
+        if (value && typeof value === 'object') {
+            let out = '';
+            for (const k of Object.keys(value)) {
+                const v = value[k];
+                if (v && typeof v === 'object') {
+                    out += pad + k + (Array.isArray(v) && !v.length ? ': []\n' : ':\n' + toYaml(v, pad + '  '));
+                } else {
+                    out += pad + k + ': ' + JSON.stringify(v) + '\n';
+                }
+            }
+            return out;
+        }
+        return pad + String(value) + '\n';
+    }
+
+    /** 解析用户填的额外参数；填错时给出可读的提示而不是静默忽略。 */
+    function extraParams() {
+        const raw = String(settings.extraParams || '').trim();
+        if (!raw) return null;
+        try {
+            const obj = JSON.parse(raw);
+            return (obj && typeof obj === 'object') ? obj : null;
+        } catch (e) {
+            throw new Error('自定义参数不是合法的 JSON：' + (e && e.message ? e.message : e));
+        }
     }
 
     /** 通道协议：custom 会让宿主的密钥失效，统一映射为等价的 openai。 */
@@ -314,6 +360,12 @@
             if (c.key) payload.proxy_password = c.key;
         } else if (host.source === 'custom') {
             payload.custom_url = (ctx() && ctx().chatCompletionSettings && ctx().chatCompletionSettings.custom_url) || '';
+        }
+
+        // 用户自定义的额外参数：交给宿主合并进上游请求体（宿主用 YAML 文本）
+        const extra = extraParams();
+        if (extra) {
+            payload.custom_include_body = toYaml(extra, '').replace(/\n+$/, '');
         }
 
         let content = '';
@@ -629,6 +681,22 @@
         body.appendChild(selectRow('并发数', 'concurrency', [
             ['1', '1（最稳）'], ['2', '2'], ['3', '3（默认）'], ['4', '4'], ['6', '6（最快）'],
         ], v => { settings.concurrency = Number(v) || 3; saveSettings(); }));
+
+        // 高级：自定义请求参数（各家锁思考的写法不同，交给使用者自己填）
+        body.appendChild(el('div', 'tipsy-tr-subtitle', '高级'));
+        const exLine = el('div', 'tipsy-tr-line tipsy-tr-col');
+        exLine.appendChild(el('span', 'tipsy-tr-field', '额外请求参数（JSON，可留空）'));
+        const exInp = document.createElement('textarea');
+        exInp.className = 'tipsy-tr-textarea';
+        exInp.rows = 3;
+        exInp.spellcheck = false;
+        exInp.placeholder = '例如锁掉思考：{"thinking": {"type": "disabled"}}\n或（部分端点）：{"enable_thinking": false}';
+        exInp.value = settings.extraParams || '';
+        exInp.onchange = () => { settings.extraParams = exInp.value; saveSettings(); };
+        exLine.appendChild(exInp);
+        const exHint = el('div', 'tipsy-tr-hint', '会原样并入发给模型的请求；不同端点关闭思考的写法不同，请按你的端点文档填写。');
+        exLine.appendChild(exHint);
+        body.appendChild(exLine);
 
         const asLine = el('div', 'tipsy-tr-line');
         const asLabel = el('label', 'tipsy-tr-check');
