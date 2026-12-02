@@ -1,5 +1,5 @@
 /**
- * 就地翻译 —— SillyTavern / Luker 扩展（纯前端，无依赖，不改动宿主文件）
+ * 就地翻译 —— SillyTavern 扩展（纯前端，无依赖，不改动宿主文件）
  *
  * 纯前端：不改动 SillyTavern 任何文件，不需要服务端插件，不需要改 config.yaml。
  * 三种翻译通道：
@@ -17,7 +17,7 @@
     'use strict';
 
     const MODULE = 'tipsy_translate';
-    const TAG = '[tipsy-translate]';
+    const TAG = '[jiudifanyi]';
     const LS_KEY = 'tipsy_translate_settings_v1';
     const BILI = 'https://index-translate.bilibili.com/v1/chat/completions';
     const MYMEMORY = 'https://api.mymemory.translated.net/get';
