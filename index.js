@@ -1,0 +1,636 @@
+/**
+ * 就地翻译 —— SillyTavern / Luker 扩展（纯前端，无依赖，不改动宿主文件）
+ *
+ * 纯前端：不改动 SillyTavern 任何文件，不需要服务端插件，不需要改 config.yaml。
+ * 三种翻译通道：
+ *   free   免密钥公共端点（B站 Index-Translate，浏览器直连；失败降级 MyMemory）
+ *   st     SillyTavern 生成端点（/api/backends/chat-completions/generate，服务端代理，无跨域）
+ *   custom 自定义 OpenAI 兼容端点（同样经 ST 服务端转发，可填 URL/密钥/模型）
+ *
+ * 展示样式：inline 就地嵌入（默认） / interleave 逐段对照 / split 全文对照
+ * 另有术语库（占位符保护专有名词）。
+ *
+ * 独立实现，Apache-2.0。做法学习自 FluentRead（https://github.com/FluentRead/FluentRead,
+ * GPL-3.0-only）的公开设计：免密钥翻译池、分段并发、失败换线、术语占位符保护 —— 未复制其源码。
+ */
+(function () {
+    'use strict';
+
+    const MODULE = 'tipsy_translate';
+    const TAG = '[tipsy-translate]';
+    const LS_KEY = 'tipsy_translate_settings_v1';
+    const BILI = 'https://index-translate.bilibili.com/v1/chat/completions';
+    const MYMEMORY = 'https://api.mymemory.translated.net/get';
+
+    const DEFAULTS = {
+        provider: 'free',            // free | st | custom
+        targetLang: 'zh-CN',
+        layout: 'inline',            // inline | interleave | split
+        reasoning: 'off',            // on | off
+        custom: { url: '', key: '', model: '', source: 'custom' },
+        glossaryEnabled: true,
+        glossary: '',                // 兼容旧格式（每行 原文=译文）
+        glossaryList: [],            // 结构化术语条目：[{from,to}]
+        styleOpts: { size: '1em', color: '', bg: 100, bold: false, italic: false },
+        batchSize: 8,
+        concurrency: 3,
+    };
+
+    let settings = null;
+    const state = { busy: false, pageMode: false, observer: null, retry: 0 };
+
+    /* ================= 基础 ================= */
+
+    function ctx() {
+        try { return (window.SillyTavern && window.SillyTavern.getContext) ? window.SillyTavern.getContext() : null; }
+        catch { return null; }
+    }
+
+    function clone(o) { return JSON.parse(JSON.stringify(o)); }
+
+    function loadSettings() {
+        const c = ctx();
+        let stored = null;
+        if (c && c.extensionSettings) {
+            stored = c.extensionSettings[MODULE] || null;   // 只读，不写入 —— 避免在未保存时污染 ST 设置
+        } else {
+            try { stored = JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch { stored = {}; }
+        }
+        const s = Object.assign(clone(DEFAULTS), stored || {});
+        s.custom = Object.assign(clone(DEFAULTS.custom), (stored && stored.custom) || {});
+        settings = s;
+        return s;
+    }
+
+    function saveSettings() {
+        const c = ctx();
+        if (c && c.extensionSettings) c.extensionSettings[MODULE] = settings;
+        try { localStorage.setItem(LS_KEY, JSON.stringify(settings)); } catch { }
+        try { c && c.saveSettingsDebounced && c.saveSettingsDebounced(); } catch { }
+    }
+
+    function headers() {
+        const c = ctx();
+        try {
+            if (c && c.getRequestHeaders) return c.getRequestHeaders();
+        } catch { }
+        return { 'Content-Type': 'application/json' };
+    }
+
+    /* ================= 术语库（占位符保护） ================= */
+
+    function parseGlossary(text) {
+        const out = [];
+        for (const raw of String(text || '').split(/\r?\n/)) {
+            const line = raw.trim();
+            if (!line || line.startsWith('#')) continue;
+            const m = line.split(/\s*(?:=>|=|→|,|\t)\s*/);
+            if (m.length >= 2 && m[0] && m[1]) out.push({ from: m[0], to: m.slice(1).join(' ') });
+        }
+        return out;
+    }
+
+    /** 纯 ASCII 标记：中文括号/特殊符号会被模型改写，实测只有大写字母标记能原样保留。 */
+    function token(i) {
+        let s = '';
+        i = i + 1;
+        while (i > 0) { const r = (i - 1) % 26; s = String.fromCharCode(65 + r) + s; i = Math.floor((i - 1) / 26); }
+        return 'ZZTERM' + s + 'ZZ';
+    }
+
+    function protect(texts, terms) {
+        const tokenMap = new Map();
+        let n = 0;
+        const prepared = texts.map(text => {
+            let t = String(text);
+            for (const term of terms) {
+                if (!term.from) continue;
+                let idx, from = 0;
+                while ((idx = t.indexOf(term.from, from)) !== -1) {
+                    let tk = tokenMap.get(term.from);
+                    if (!tk) { tk = token(n++); tokenMap.set(term.from, tk); tokenMap.set(tk, term.to); }
+                    t = t.slice(0, idx) + tk + t.slice(idx + term.from.length);
+                    from = idx + tk.length;
+                }
+            }
+            return t;
+        });
+        return { texts: prepared, tokenMap };
+    }
+
+    /** 生效的术语：优先结构化条目，兼容旧的文本格式。 */
+    function activeTerms() {
+        const list = Array.isArray(settings.glossaryList) ? settings.glossaryList : [];
+        const clean = list.filter(x => x && String(x.from || '').trim());
+        if (clean.length) return clean.map(x => ({ from: String(x.from).trim(), to: String(x.to || '').trim() }));
+        return parseGlossary(settings.glossary);
+    }
+
+    /** 外观设置 → CSS 变量，改完立即生效。 */
+    function applyStyle() {
+        const st = settings.styleOpts || {};
+        const bg = Math.max(0, Math.min(100, st.bg == null ? 100 : Number(st.bg)));
+        const r = document.documentElement.style;
+        r.setProperty('--tt-size', st.size || '1em');
+        r.setProperty('--tt-color', st.color || 'inherit');
+        r.setProperty('--tt-bg-alpha', String(bg / 100 * 0.16));
+        r.setProperty('--tt-border-alpha', String(bg / 100));
+        r.setProperty('--tt-weight', st.bold ? '600' : 'inherit');
+        r.setProperty('--tt-fontstyle', st.italic ? 'italic' : 'normal');
+    }
+
+    function restore(text, tokenMap) {
+        let t = String(text || '');
+        for (const [k, v] of tokenMap) if (k.startsWith('ZZTERM')) t = t.split(k).join(v);
+        return t;
+    }
+
+    /* ================= 分批 + 并发 ================= */
+
+    async function translateAll(texts, onBatch) {
+        const BATCH = Math.max(1, Math.min(Number(settings.batchSize) || 8, 20));
+        const CONC = Math.max(1, Math.min(Number(settings.concurrency) || 3, 6));
+        const prep = protect(texts, settings.glossaryEnabled ? activeTerms() : []);
+        const starts = [];
+        for (let i = 0; i < texts.length; i += BATCH) starts.push(i);
+        const outs = new Array(texts.length).fill('');
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < starts.length) {
+                const start = starts[cursor++];
+                const slice = prep.texts.slice(start, start + BATCH);
+                let got;
+                try { got = await translateBatch(slice); } catch (e) { console.warn(TAG, '批次失败', e); got = []; }
+                const restored = got.map(t => restore(t || '', prep.tokenMap));
+                restored.forEach((t, j) => { outs[start + j] = t; });
+                if (onBatch) onBatch(start, restored);
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONC, starts.length) }, worker));
+        return outs;
+    }
+
+    function langName(code) {
+        return ({ 'zh-CN': '简体中文', 'zh-TW': '繁体中文', en: 'English', ja: '日本語', ko: '한국어', ru: 'Русский', fr: 'Français', de: 'Deutsch', es: 'Español' })[code] || code;
+    }
+
+    function buildPrompt(texts) {
+        const numbered = texts.map(t => '§§ ' + String(t).replace(/\r?\n/g, ' ⏎ ')).join('\n');
+        return [
+            `把下面每一行翻译成${langName(settings.targetLang)}。`,
+            '要求：保持每行开头的 §§ 标记、行数与顺序完全不变；只翻译正文；不添加解释、编号或多余空行。',
+            '',
+            numbered,
+        ].join('\n');
+    }
+
+    function parseLines(content) {
+        return String(content || '').split(/\r?\n/)
+            .map(l => l.replace(/^\s*§§\s*/, '').replace(/^\s*\d+[.)、]\s*/, '').replace(/⏎/g, '\n').trim())
+            .filter(Boolean);
+    }
+
+    /* ================= 三种通道 ================= */
+
+    async function translateBatch(texts) {
+        if (settings.provider === 'free') return viaFree(texts);
+        return viaST(texts);
+    }
+
+    async function viaFree(texts) {
+        const res = await fetch(BILI, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: 'Index-Translate-35B-A3B', temperature: 0.2, chat_template_kwargs: { enable_thinking: false }, messages: [{ role: 'user', content: buildPrompt(texts) }] }),
+        });
+        if (!res.ok) throw new Error('免费端点 HTTP ' + res.status);
+        const data = await res.json();
+        const lines = parseLines(data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '');
+        // 行序对齐；缺的用 MyMemory 补（免密钥兜底）
+        if (lines.length >= texts.length) return lines.slice(0, texts.length);
+        const out = lines.slice();
+        for (let i = out.length; i < texts.length; i++) {
+            try { out[i] = await viaMyMemory(texts[i]); } catch { out[i] = ''; }
+        }
+        return out;
+    }
+
+    async function viaMyMemory(text) {
+        const pair = 'en|' + settings.targetLang.replace('-CN', '').replace('-TW', '');
+        const url = MYMEMORY + '?q=' + encodeURIComponent(String(text).slice(0, 480)) + '&langpair=' + encodeURIComponent(pair);
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('MyMemory HTTP ' + res.status);
+        const data = await res.json();
+        return (data && data.responseData && data.responseData.translatedText) || '';
+    }
+
+    async function viaST(texts) {
+        const c = settings.custom || {};
+        const useCustom = settings.provider === 'custom' && c.url;
+        const body = {
+            chat_completion_source: useCustom ? (c.source || 'custom') : undefined,
+            model: useCustom ? (c.model || undefined) : undefined,
+            messages: [{ role: 'user', content: buildPrompt(texts) }],
+            max_tokens: 4096,
+        };
+        if (useCustom) { body.reverse_proxy = c.url; body.proxy_password = c.key || ''; }
+        if (settings.reasoning === 'on') body.reasoning_effort = 'high';
+        Object.keys(body).forEach(k => body[k] === undefined && delete body[k]);
+
+        const res = await fetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
+            body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error('ST 生成端点 HTTP ' + res.status);
+        const data = await res.json();
+        const lines = parseLines(extractContent(data));
+        if (lines.length >= texts.length) return lines.slice(0, texts.length);
+        return lines.concat(texts.slice(lines.length).map(() => '')); // 缺的留空，由 UI 提示
+    }
+
+    function extractContent(data) {
+        if (!data) return '';
+        if (typeof data === 'string') return data;
+        const ch = data.choices && data.choices[0];
+        if (ch) {
+            const m = ch.message ? ch.message.content : null;
+            if (typeof m === 'string') return m;
+            if (Array.isArray(m)) return m.map(x => (x && x.text) || '').join('');
+            if (typeof ch.text === 'string') return ch.text;
+        }
+        if (Array.isArray(data.content)) return data.content.map(x => (x && x.text) || '').join('');
+        const cand = data.candidates && data.candidates[0];
+        if (cand && cand.content && Array.isArray(cand.content.parts)) return cand.content.parts.map(p => (p && p.text) || '').join('');
+        return '';
+    }
+
+    /* ================= 消息与分段 ================= */
+
+    function chatRoot() { return document.querySelector('#chat'); }
+
+    function messageNodes() {
+        const root = chatRoot();
+        if (!root) return [];
+        return [...root.querySelectorAll('.mes[mesid]')].filter(m => m.querySelector('.mes_text'));
+    }
+
+    function visibleMessages() {
+        const all = messageNodes();
+        const vis = all.filter(m => { const r = m.getBoundingClientRect(); return r.bottom > -80 && r.top < (window.innerHeight + 80) && r.height > 0; });
+        return vis.length ? vis : all.slice(-6);
+    }
+
+    /** 拆段：优先按 <p>，没有则按空行。返回带 DOM 锚点，供「就地嵌入」插入。 */
+    function paragraphsOf(mes) {
+        const box = mes.querySelector('.mes_text');
+        if (!box) return [];
+        const out = [];
+        const ps = [...box.querySelectorAll('p')];
+        if (ps.length) {
+            for (const p of ps) { const t = (p.innerText || '').trim(); if (t) out.push({ el: p, text: t }); }
+        }
+        if (!out.length) {
+            const t = (box.innerText || '').trim();
+            if (t) t.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean).forEach(s => out.push({ el: box, text: s }));
+        }
+        return out;
+    }
+
+    function clearTranslations(mes) {
+        mes.querySelectorAll('.tipsy-tr-block, .tipsy-tr-inline, .tipsy-tr-inlinebar').forEach(e => e.remove());
+    }
+
+    function paraEl(text, cls) {
+        const d = document.createElement('div');
+        d.className = 'tipsy-tr-para ' + cls.split(' ').map(k => 'tipsy-tr-' + k).join(' ');
+        d.textContent = text;
+        return d;
+    }
+
+    function createInline(mes, items) {
+        clearTranslations(mes);
+        const els = new Array(items.length);
+        items.forEach((it, i) => {
+            const t = paraEl('翻译中…', 'trans pending inline');
+            const anchor = it.el.closest('blockquote') || it.el;
+            anchor.insertAdjacentElement('afterend', t);
+            els[i] = t;
+        });
+        const bar = document.createElement('div');
+        bar.className = 'tipsy-tr-inlinebar';
+        const hide = document.createElement('button');
+        hide.className = 'tipsy-tr-hide'; hide.type = 'button'; hide.textContent = '隐藏译文';
+        hide.onclick = () => clearTranslations(mes);
+        bar.appendChild(hide);
+        (mes.querySelector('.mes_text') || mes).appendChild(bar);
+        return setter(els);
+    }
+
+    function createCompare(mes, items, layout) {
+        clearTranslations(mes);
+        const box = document.createElement('div');
+        box.className = 'tipsy-tr-block tipsy-tr-' + layout;
+        const label = document.createElement('div');
+        label.className = 'tipsy-tr-label';
+        label.textContent = layout === 'interleave' ? '逐段对照' : '全文对照';
+        box.appendChild(label);
+        const body = document.createElement('div');
+        body.className = 'tipsy-tr-body';
+        const els = new Array(items.length);
+        const pend = () => paraEl('翻译中…', 'trans pending');
+        if (layout === 'interleave') {
+            items.forEach((it, i) => { body.appendChild(paraEl(it.text, 'orig')); els[i] = pend(); body.appendChild(els[i]); });
+        } else {
+            const h1 = document.createElement('div'); h1.className = 'tipsy-tr-colhead'; h1.textContent = '原文'; body.appendChild(h1);
+            items.forEach(it => body.appendChild(paraEl(it.text, 'orig')));
+            const h2 = document.createElement('div'); h2.className = 'tipsy-tr-colhead'; h2.textContent = '译文'; body.appendChild(h2);
+            items.forEach((_, i) => { els[i] = pend(); body.appendChild(els[i]); });
+        }
+        const hide = document.createElement('button');
+        hide.className = 'tipsy-tr-hide'; hide.type = 'button'; hide.textContent = '隐藏译文';
+        hide.onclick = () => box.remove();
+        box.append(body, hide);
+        (mes.querySelector('.mes_text') || mes).appendChild(box);
+        return setter(els);
+    }
+
+    function setter(els) {
+        return {
+            set(i, text, done) {
+                const el = els[i];
+                if (!el) return;
+                el.textContent = text || (done ? '（这段没译出，可重试）' : '翻译中…');
+                if (text || done) el.classList.remove('tipsy-tr-pending');
+            },
+        };
+    }
+
+    /* ================= 翻译入口 ================= */
+
+    async function translateMessages(messages) {
+        if (state.busy) return;
+        const groups = messages.map(mes => ({ mes, items: paragraphsOf(mes) })).filter(g => g.items.length);
+        if (!groups.length) return;
+        state.busy = true;
+        try {
+            const layout = settings.layout === 'split' ? 'split' : (settings.layout === 'interleave' ? 'interleave' : 'inline');
+            const views = groups.map(g => layout === 'inline' ? createInline(g.mes, g.items) : createCompare(g.mes, g.items, layout));
+            const flat = [];
+            groups.forEach((g, gi) => g.items.forEach((it, pi) => { it.text = it.text; flat.push({ text: it.text, view: views[gi], pi }); }));
+            const outs = await translateAll(flat.map(x => x.text), (start, got) => {
+                got.forEach((t, j) => { const f = flat[start + j]; if (f) f.view.set(f.pi, t ? t : '', !t); });
+            });
+            outs.forEach((t, i) => { const f = flat[i]; if (f) f.view.set(f.pi, t || '', true); });
+        } catch (e) {
+            console.error(TAG, e);
+            if (typeof toastr !== 'undefined') toastr.error('翻译失败：' + (e && e.message ? e.message : e));
+        } finally { state.busy = false; }
+    }
+
+    async function translateOne(mes) { return translateMessages([mes]); }
+
+    /* ================= UI ================= */
+
+    function el(tag, cls, text) {
+        const d = document.createElement(tag);
+        if (cls) d.className = cls;
+        if (text != null) d.textContent = text;
+        return d;
+    }
+
+    function buildBall() {
+        if (document.getElementById('tipsy_tr_ball')) return;
+        const ball = el('div', 'tipsy-tr-ball');
+        ball.id = 'tipsy_tr_ball';
+        ball.title = '翻译本页消息 / 恢复原文';
+        ball.appendChild(el('span', 'tipsy-tr-ball-icon', '译'));
+        ball.onclick = async () => {
+            if (state.pageMode) {
+                messageNodes().forEach(clearTranslations);
+                state.pageMode = false;
+                ball.classList.remove('on');
+                ball.title = '翻译本页消息';
+                return;
+            }
+            ball.classList.add('loading');
+            await translateMessages(visibleMessages());
+            state.pageMode = true;
+            ball.classList.remove('loading');
+            ball.classList.add('on');
+            ball.title = '点击恢复原文';
+        };
+        document.body.appendChild(ball);
+    }
+
+    function buildPanel() {
+        const host = document.querySelector('#extensions_settings') || document.querySelector('#extensions_settings2') || document.querySelector('#right-nav-panel');
+        if (!host || document.getElementById('tipsy_tr_panel')) return host && null;
+
+        const wrap = el('div', 'tipsy-tr-panel inline-drawer');
+        wrap.id = 'tipsy_tr_panel';
+        const head = el('div', 'inline-drawer-toggle inline-drawer-header');
+        head.appendChild(el('b', '', '就地翻译'));
+        const icon = el('div', 'inline-drawer-icon fa-solid fa-circle-chevron-down down');
+        head.appendChild(icon);
+        const body = el('div', 'inline-drawer-content');
+        wrap.append(head, body);
+        head.onclick = () => wrap.classList.toggle('open');
+
+        settings = settings || loadSettings();
+
+        // 翻译通道
+        body.appendChild(el('div', 'tipsy-tr-subtitle', '翻译服务'));
+        body.appendChild(selectRow('通道', 'provider', [
+            ['free', '免密钥公共端点（默认，免费）'],
+            ['st', 'SillyTavern 当前模型'],
+            ['custom', '自定义 OpenAI 兼容端点'],
+        ], v => { settings.provider = v; saveSettings(); renderCustom(); }));
+
+        const customBox = el('div', 'tipsy-tr-custom');
+        customBox.appendChild(inputRow('接口地址', 'custom.url', 'https://api.openai.com/v1'));
+        customBox.appendChild(inputRow('密钥', 'custom.key', 'sk-…', 'password'));
+        customBox.appendChild(inputRow('模型名', 'custom.model', 'gpt-4o / deepseek-chat'));
+        customBox.appendChild(selectRow('协议', 'custom.source', [
+            ['custom', 'OpenAI 兼容（通用）'],
+            ['openai', 'OpenAI'],
+            ['deepseek', 'DeepSeek'],
+            ['openrouter', 'OpenRouter'],
+            ['ollama', 'Ollama'],
+        ], v => { settings.custom.source = v; saveSettings(); }));
+        body.appendChild(customBox);
+        const renderCustom = () => { customBox.style.display = (settings.provider === 'custom') ? '' : 'none'; };
+
+        // 显示
+        body.appendChild(el('div', 'tipsy-tr-subtitle', '显示'));
+        body.appendChild(selectRow('样式', 'layout', [
+            ['inline', '就地嵌入（译文插在每段原文下方）'],
+            ['interleave', '逐段对照（原文1/译文1/原文2/译文2）'],
+            ['split', '全文对照（原文全文 / 译文全文）'],
+        ], v => { settings.layout = v; saveSettings(); }));
+        body.appendChild(selectRow('目标语言', 'targetLang', [
+            ['zh-CN', '简体中文'], ['zh-TW', '繁体中文'], ['en', 'English'], ['ja', '日本語'], ['ko', '한국어'], ['ru', 'Русский'],
+        ], v => { settings.targetLang = v; saveSettings(); }));
+        body.appendChild(selectRow('推理', 'reasoning', [
+            ['off', '关闭'], ['on', '开启（发送 reasoning_effort）'],
+        ], v => { settings.reasoning = v; saveSettings(); }));
+
+        // 译文外观
+        body.appendChild(el('div', 'tipsy-tr-subtitle', '译文外观'));
+        body.appendChild(selectRow('字号', 'styleOpts.size', [
+            ['0.9em', '小'], ['1em', '标准'], ['1.05em', '略大'], ['1.15em', '大'], ['1.3em', '很大'],
+        ], v => { settings.styleOpts.size = v; saveSettings(); applyStyle(); }));
+
+        const cLine = el('label', 'tipsy-tr-line');
+        cLine.appendChild(el('span', 'tipsy-tr-field', '译文颜色'));
+        const cInp = el('input', 'tipsy-tr-color'); cInp.type = 'color';
+        cInp.value = settings.styleOpts.color || '#ef4776';
+        cInp.oninput = () => { settings.styleOpts.color = cInp.value; saveSettings(); applyStyle(); };
+        const cReset = el('button', 'tipsy-tr-reset', '跟随主题');
+        cReset.type = 'button';
+        cReset.onclick = () => { settings.styleOpts.color = ''; saveSettings(); cInp.value = '#ef4776'; applyStyle(); };
+        cLine.append(cInp, cReset);
+        body.appendChild(cLine);
+
+        const bLine = el('label', 'tipsy-tr-line');
+        bLine.appendChild(el('span', 'tipsy-tr-field', '底色强度'));
+        const bInp = el('input', 'tipsy-tr-range'); bInp.type = 'range'; bInp.min = '0'; bInp.max = '100'; bInp.value = String(settings.styleOpts.bg == null ? 100 : settings.styleOpts.bg);
+        bInp.oninput = () => { settings.styleOpts.bg = Number(bInp.value); saveSettings(); applyStyle(); };
+        bLine.appendChild(bInp);
+        body.appendChild(bLine);
+
+        const xLine = el('div', 'tipsy-tr-line');
+        const boldL = el('label', 'tipsy-tr-check');
+        const boldI = el('input'); boldI.type = 'checkbox'; boldI.checked = !!settings.styleOpts.bold;
+        boldI.onchange = () => { settings.styleOpts.bold = boldI.checked; saveSettings(); applyStyle(); };
+        boldL.append(boldI, el('span', '', '加粗'));
+        const italL = el('label', 'tipsy-tr-check');
+        const italI = el('input'); italI.type = 'checkbox'; italI.checked = !!settings.styleOpts.italic;
+        italI.onchange = () => { settings.styleOpts.italic = italI.checked; saveSettings(); applyStyle(); };
+        italL.append(italI, el('span', '', '斜体'));
+        xLine.append(boldL, italL);
+        body.appendChild(xLine);
+
+        // 术语库（结构化条目：原文 → 指定译法）
+        body.appendChild(el('div', 'tipsy-tr-subtitle', '术语库'));
+        const gLine = el('label', 'tipsy-tr-check');
+        const gChk = el('input'); gChk.type = 'checkbox'; gChk.checked = !!settings.glossaryEnabled;
+        gChk.onchange = () => { settings.glossaryEnabled = gChk.checked; saveSettings(); };
+        gLine.append(gChk, el('span', '', '启用术语保护'));
+        body.appendChild(gLine);
+        body.appendChild(el('div', 'tipsy-tr-hint', '左填原文、右填你想要的译法；翻译时这些词会按指定的写法输出。'));
+
+        const glWrap = el('div', 'tipsy-tr-glist');
+        const glHead = el('div', 'tipsy-tr-ghead');
+        glHead.append(el('span', 'tipsy-tr-gcol', '原文'), el('span', 'tipsy-tr-gcol', '指定译法'), el('span', 'tipsy-tr-gcol', ''));
+        const glRows = el('div', 'tipsy-tr-grows');
+        glWrap.append(glHead, glRows);
+        body.appendChild(glWrap);
+
+        const glAdd = el('button', 'tipsy-tr-gadd', '＋ 添加一条');
+        glAdd.type = 'button';
+        glAdd.onclick = () => {
+            if (!Array.isArray(settings.glossaryList)) settings.glossaryList = [];
+            settings.glossaryList.push({ from: '', to: '' });
+            saveSettings(); renderRows();
+        };
+        body.appendChild(glAdd);
+
+        function renderRows() {
+            if (!Array.isArray(settings.glossaryList)) settings.glossaryList = [];
+            glRows.innerHTML = '';
+            settings.glossaryList.forEach((item, i) => {
+                const row = el('div', 'tipsy-tr-grow');
+                const a = el('input', 'tipsy-tr-ginput'); a.type = 'text'; a.placeholder = '如 Napoleon'; a.value = item.from || '';
+                const b = el('input', 'tipsy-tr-ginput'); b.type = 'text'; b.placeholder = '如 拿破仑'; b.value = item.to || '';
+                const del = el('button', 'tipsy-tr-gdel', '×'); del.type = 'button'; del.title = '删除这一条';
+                a.oninput = () => { item.from = a.value; saveSettings(); };
+                b.oninput = () => { item.to = b.value; saveSettings(); };
+                del.onclick = () => { settings.glossaryList.splice(i, 1); saveSettings(); renderRows(); };
+                row.append(a, el('span', 'tipsy-tr-garrow', '→'), b, del);
+                glRows.appendChild(row);
+            });
+            if (!settings.glossaryList.length) glRows.appendChild(el('div', 'tipsy-tr-hint', '还没有术语，点下面的按钮添加。'));
+        }
+        renderRows();
+
+        body.appendChild(el('div', 'tipsy-tr-hint', '入口：右下角「译」悬浮球 / 每条消息下方的「翻译」按钮。译文为临时显示，不进聊天记录。'));
+
+        host.appendChild(wrap);
+        renderCustom();
+        return null;
+    }
+
+    function selectRow(label, key, options, onChange) {
+        const line = el('label', 'tipsy-tr-line');
+        line.appendChild(el('span', 'tipsy-tr-field', label));
+        const sel = el('select', 'tipsy-tr-select');
+        for (const [v, t] of options) { const o = el('option', '', t); o.value = v; sel.appendChild(o); }
+        sel.value = labelfor(key);
+        sel.onchange = () => onChange(sel.value);
+        function labelfor(k) {
+            if (k === 'custom.source') return settings.custom.source;
+            if (k === 'styleOpts.size') return settings.styleOpts.size;
+            return settings[k];
+        }
+        line.appendChild(sel);
+        return line;
+    }
+
+    function inputRow(label, key, ph, type) {
+        const line = el('label', 'tipsy-tr-line');
+        line.appendChild(el('span', 'tipsy-tr-field', label));
+        const inp = el('input', 'tipsy-tr-input');
+        inp.type = type || 'text';
+        inp.placeholder = ph || '';
+        inp.value = key === 'custom.url' ? settings.custom.url : (key === 'custom.key' ? settings.custom.key : settings.custom.model);
+        inp.oninput = () => {
+            if (key === 'custom.url') settings.custom.url = inp.value;
+            else if (key === 'custom.key') settings.custom.key = inp.value;
+            else settings.custom.model = inp.value;
+            saveSettings();
+        };
+        line.appendChild(inp);
+        return line;
+    }
+
+    function decorateMessages() {
+        for (const mes of messageNodes()) {
+            if (mes.querySelector('.tipsy-tr-btn')) continue;
+            const host = mes.querySelector('.mes_buttons') || mes.querySelector('.mes_text') || mes;
+            const btn = el('button', 'tipsy-tr-btn', '翻译');
+            btn.type = 'button';
+            btn.title = '翻译这条消息';
+            btn.onclick = async () => {
+                btn.disabled = true; btn.textContent = '…';
+                await translateOne(mes);
+                btn.disabled = false; btn.textContent = '翻译';
+            };
+            host.appendChild(btn);
+        }
+    }
+
+    /* ================= 启动 ================= */
+
+    function boot() {
+        settings = loadSettings();
+        applyStyle();
+
+        // 等 DOM 与 #chat 就绪
+        const tryInit = () => {
+            if (!chatRoot()) { if (state.retry++ < 60) setTimeout(tryInit, 500); return; }
+            buildBall();
+            buildPanel();
+            decorateMessages();
+            if (!state.observer) {
+                state.observer = new MutationObserver(() => decorateMessages());
+                state.observer.observe(chatRoot(), { childList: true, subtree: true });
+            }
+        };
+        tryInit();
+        console.log(TAG, '已加载（通道：' + settings.provider + '，样式：' + settings.layout + '）');
+    }
+
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+    else boot();
+})();

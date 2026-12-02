@@ -1,0 +1,248 @@
+/* 就地翻译 —— 样式
+   作用域统一 .tipsy-tr- 前缀，避免影响 SillyTavern 本体样式。
+   译文的颜色/字号/底色走 CSS 变量（--tt-*），由扩展面板「译文外观」实时调整。 */
+
+/* ---------- 译文段落（就地嵌入与对照块共用） ---------- */
+.tipsy-tr-para {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.65;
+    padding: 4px 8px;
+    border-radius: 6px;
+}
+
+.tipsy-tr-trans {
+    font-size: var(--tt-size, 1em);
+    color: var(--tt-color, inherit);
+    font-weight: var(--tt-weight, inherit);
+    font-style: var(--tt-fontstyle, normal);
+    background: rgba(239, 71, 118, var(--tt-bg-alpha, .16));
+    border-left: 2px solid rgba(239, 71, 118, var(--tt-border-alpha, 1));
+}
+
+.tipsy-tr-orig {
+    color: inherit;
+    opacity: .7;
+    background: rgba(127, 140, 170, .10);
+}
+
+.tipsy-tr-para.tipsy-tr-pending {
+    opacity: .45;
+    font-style: italic;
+}
+
+/* 就地嵌入：插在每段原文后面 */
+.tipsy-tr-para.tipsy-tr-inline {
+    display: block;
+    margin: 3px 0 13px;
+    border-radius: 0 6px 6px 0;
+}
+
+.tipsy-tr-inlinebar { margin: 2px 0 0; text-align: right; }
+
+/* ---------- 对照块（另起式） ---------- */
+.tipsy-tr-block {
+    margin: 10px 0 4px;
+    padding: 9px 12px;
+    border-left: 3px solid rgba(239, 71, 118, .8);
+    background: rgba(239, 71, 118, .07);
+    border-radius: 0 8px 8px 0;
+    font-size: .95em;
+    line-height: 1.65;
+}
+
+.tipsy-tr-label {
+    font-size: 11px;
+    color: rgb(239, 71, 118);
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+.tipsy-tr-body { display: flex; flex-direction: column; gap: 4px; }
+
+.tipsy-tr-colhead {
+    font-size: 11px;
+    color: rgb(239, 71, 118);
+    font-weight: 600;
+    margin: 8px 0 2px;
+    opacity: .85;
+}
+
+.tipsy-tr-hide {
+    margin-top: 6px;
+    background: none;
+    border: none;
+    color: rgb(239, 71, 118);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0;
+}
+
+/* ---------- 每条消息的「翻译」按钮 ---------- */
+.tipsy-tr-btn {
+    margin: 6px 6px 0 0;
+    display: inline-block;
+    padding: 2px 10px;
+    font-size: 11px;
+    cursor: pointer;
+    border: 1px solid rgba(239, 71, 118, .5);
+    background: transparent;
+    color: rgb(239, 71, 118);
+    border-radius: 8px;
+}
+.tipsy-tr-btn:disabled { opacity: .5; cursor: default; }
+
+/* ---------- 悬浮球 ---------- */
+.tipsy-tr-ball {
+    position: fixed;
+    right: 18px;
+    bottom: 84px;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(239, 71, 118, .92);
+    color: #fff;
+    font-size: 17px;
+    font-weight: 700;
+    cursor: pointer;
+    z-index: 30000;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, .35);
+    user-select: none;
+    transition: transform .15s ease, opacity .15s ease;
+}
+.tipsy-tr-ball:hover { transform: scale(1.06); }
+.tipsy-tr-ball.on { background: rgba(70, 160, 110, .95); }
+.tipsy-tr-ball.loading { opacity: .6; }
+
+/* ---------- 设置面板 ---------- */
+.tipsy-tr-panel .tipsy-tr-subtitle {
+    font-weight: 600;
+    font-size: 12px;
+    opacity: .85;
+    margin: 10px 0 4px;
+}
+
+.tipsy-tr-panel .tipsy-tr-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0;
+}
+
+.tipsy-tr-panel .tipsy-tr-field {
+    min-width: 68px;
+    font-size: 12px;
+    opacity: .75;
+    flex: none;
+}
+
+.tipsy-tr-panel .tipsy-tr-select,
+.tipsy-tr-panel .tipsy-tr-input {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    padding: 3px 6px;
+}
+
+.tipsy-tr-panel .tipsy-tr-color {
+    flex: none;
+    width: 44px;
+    height: 24px;
+    padding: 0;
+    background: none;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, .2));
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+.tipsy-tr-panel .tipsy-tr-range { flex: 1; min-width: 0; }
+
+.tipsy-tr-panel .tipsy-tr-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    margin: 4px 0;
+}
+
+.tipsy-tr-panel .tipsy-tr-reset {
+    flex: none;
+    background: none;
+    border: none;
+    color: rgb(239, 71, 118);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0;
+}
+
+/* ---------- 术语库（条目式） ---------- */
+.tipsy-tr-panel .tipsy-tr-glist {
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, .14));
+    border-radius: 8px;
+    padding: 6px;
+    margin: 6px 0;
+}
+
+.tipsy-tr-panel .tipsy-tr-ghead {
+    display: flex;
+    gap: 8px;
+    font-size: 11px;
+    opacity: .6;
+    padding: 0 2px 4px;
+}
+.tipsy-tr-panel .tipsy-tr-ghead .tipsy-tr-gcol { flex: 1; }
+.tipsy-tr-panel .tipsy-tr-ghead .tipsy-tr-gcol:last-child { flex: none; width: 22px; }
+
+.tipsy-tr-panel .tipsy-tr-grow {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 3px 0;
+}
+
+.tipsy-tr-panel .tipsy-tr-ginput {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    padding: 3px 6px;
+}
+
+.tipsy-tr-panel .tipsy-tr-garrow { flex: none; opacity: .5; font-size: 12px; }
+
+.tipsy-tr-panel .tipsy-tr-gdel {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    line-height: 1;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid rgba(239, 71, 118, .4);
+    background: transparent;
+    color: rgb(239, 71, 118);
+    cursor: pointer;
+}
+
+.tipsy-tr-panel .tipsy-tr-gadd {
+    display: block;
+    width: 100%;
+    margin: 2px 0 0;
+    padding: 5px 0;
+    font-size: 12px;
+    cursor: pointer;
+    border: 1px dashed rgba(239, 71, 118, .5);
+    background: transparent;
+    color: rgb(239, 71, 118);
+    border-radius: 8px;
+}
+
+.tipsy-tr-panel .tipsy-tr-hint {
+    font-size: 11px;
+    opacity: .6;
+    margin-top: 6px;
+    line-height: 1.5;
+}
+
+.tipsy-tr-panel .tipsy-tr-custom { margin: 4px 0 0; }
