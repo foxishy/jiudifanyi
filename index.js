@@ -35,6 +35,7 @@
         batchSize: 8,
         concurrency: 3,
         showMesBtn: 'on',            // on | off —— 是否在每条消息上显示「译」按钮
+        showBall: 'on',              // on | off —— 是否显示右下角的悬浮球
     };
 
     let settings = null;
@@ -440,6 +441,15 @@
         document.body.appendChild(ball);
     }
 
+    /** 悬浮球的显示开关：关掉后右下角的球不再出现。 */
+    function applyBall() {
+        const off = settings.showBall === 'off';
+        document.body.classList.toggle('tipsy-tr-noball', off);
+        const ball = document.getElementById('tipsy_tr_ball');
+        if (off) { if (ball) ball.style.display = 'none'; }
+        else { if (ball) ball.style.display = ''; else buildBall(); }
+    }
+
     function buildPanel() {
         const host = document.querySelector('#extensions_settings') || document.querySelector('#extensions_settings2') || document.querySelector('#right-nav-panel');
         if (!host || document.getElementById('tipsy_tr_panel')) return host && null;
@@ -499,6 +509,14 @@
         mbLabel.append(mbInp, el('span', '', '在每条消息上显示「译」按钮'));
         mbLine.appendChild(mbLabel);
         body.appendChild(mbLine);
+
+        const bbLine = el('div', 'tipsy-tr-line');
+        const bbLabel = el('label', 'tipsy-tr-check');
+        const bbInp = el('input'); bbInp.type = 'checkbox'; bbInp.checked = settings.showBall !== 'off';
+        bbInp.onchange = () => { settings.showBall = bbInp.checked ? 'on' : 'off'; saveSettings(); applyBall(); };
+        bbLabel.append(bbInp, el('span', '', '显示右下角的悬浮球'));
+        bbLine.appendChild(bbLabel);
+        body.appendChild(bbLine);
 
         // 译文外观
         body.appendChild(el('div', 'tipsy-tr-subtitle', '译文外观'));
@@ -662,7 +680,7 @@
         // 等 DOM 与 #chat 就绪
         const tryInit = () => {
             if (!chatRoot()) { if (state.retry++ < 60) setTimeout(tryInit, 500); return; }
-            buildBall();
+            applyBall();
             buildPanel();
             applyMesBtn();
             if (!state.observer) {

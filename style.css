@@ -248,3 +248,8 @@
 body.tipsy-tr-nomesbtn .tipsy-tr-mesbtn {
     display: none !important;
 }
+
+/* 面板里关掉悬浮球后不再显示 */
+body.tipsy-tr-noball .tipsy-tr-ball {
+    display: none !important;
+}
