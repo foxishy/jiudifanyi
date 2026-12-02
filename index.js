@@ -248,9 +248,13 @@
             temperature: 0.2,
         };
         if (useCustom) {
-            body.custom_url = c.url;
+            // 走宿主的「中转代理」语义：宿主会因此改用我们给的地址与密钥，
+            // 而不是它自己存的那份（custom 源下宿主只认自己的密钥，填了也无效）。
+            // 协议为 custom 时映射成 openai —— 两者请求体格式一致，且只有非 custom 的源才接受 reverse_proxy。
+            body.chat_completion_source = (c.source && c.source !== 'custom') ? c.source : 'openai';
             body.reverse_proxy = c.url;
             body.proxy_password = c.key || '';
+            delete body.custom_url;
         } else if (host.source === 'custom') {
             // 宿主自己配的是自定义端点：它的服务地址必须随请求一起送，否则服务端没有落点
             body.custom_url = (ctx() && ctx().chatCompletionSettings && ctx().chatCompletionSettings.custom_url) || '';
